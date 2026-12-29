@@ -19,10 +19,14 @@ extension AccessibilityChannel {
     }
 
     /// One pop-up menu of Logic, opened by AXPress on the control it belongs to and closed on the menu itself.
-    /// AXCancel on the control, or an Escape, can leave Logic in a menu session in which it answers nobody (LB-155).
+    /// AXCancel on the control, or an Escape without an open menu, can leave Logic in a menu session in which it
+    /// answers nobody (LB-155). Creator Studio 13.0.1 keeps a Send menu open after AXCancel on the menu (#2048); only
+    /// then, and only while this menu's window is the one pop-up window of Logic, Escape closes it.
     struct MixerPopup {
         let menu: AXUIElement
         let hosts: [AXUIElement]
+        /// No pop-up window was up before the press, so while the menu is open the only one belongs to it.
+        var openedAlone = false
 
         /// Logic hangs the menu under an ancestor of the control, for a slot under the Mixer (LB-85).
         /// The same menu can be a child of two of them.
@@ -40,25 +44,34 @@ extension AccessibilityChannel {
         static func open(_ control: AXUIElement, in hosts: [AXUIElement], timing: MixerPopupTiming, runtime: AXHelpers.Runtime,
                          action: String = kAXPressAction as String) async -> MixerPopup? {
             guard menus(in: hosts, runtime: runtime).isEmpty else { return nil }
+            let noneBefore = runtime.popupMenuWindows(control)?.isEmpty == true
             // Answers -25204 although the menu opens; the menu is looked for, not the answer.
             _ = AXHelpers.performAction(control, action, runtime: runtime)
             let found = await AccessibilityChannel.poll(timing.popup, every: timing.poll) {
                 let open = menus(in: hosts, runtime: runtime)
                 return open.count == 1 ? open[0] : nil
             }
-            return found.map { MixerPopup(menu: $0, hosts: hosts) }
+            return found.map { MixerPopup(menu: $0, hosts: hosts, openedAlone: noneBefore) }
         }
 
         func isOpen(runtime: AXHelpers.Runtime) -> Bool {
             MixerPopup.menus(in: hosts, runtime: runtime).contains { CFEqual($0, menu) }
         }
 
-        /// True when the menu is gone, by itself after a choice or by AXCancel.
+        /// True when the menu is gone, by itself after a choice, by AXCancel, or by Escape where AXCancel did nothing.
         func close(chosen: Bool = false, timing: MixerPopupTiming, runtime: AXHelpers.Runtime) async -> Bool {
             if chosen, await AccessibilityChannel.poll(1, every: timing.poll, { isOpen(runtime: runtime) ? nil : true }) == true { return true }
             guard isOpen(runtime: runtime) else { return true }
             _ = AXHelpers.performAction(menu, kAXCancelAction as String, runtime: runtime)
-            return await AccessibilityChannel.poll(timing.popup, every: timing.poll, { isOpen(runtime: runtime) ? nil : true }) == true
+            func gone(within seconds: Double) async -> Bool {
+                await AccessibilityChannel.poll(seconds, every: timing.poll, { isOpen(runtime: runtime) ? nil : true }) == true
+            }
+            guard openedAlone else { return await gone(within: timing.popup) }
+            if await gone(within: min(1, timing.popup)) { return true }
+            if let windows = runtime.popupMenuWindows(menu), windows.count == 1, isOpen(runtime: runtime) {
+                runtime.escapePopupMenu(menu, windows[0])
+            }
+            return await gone(within: timing.popup)
         }
     }
 

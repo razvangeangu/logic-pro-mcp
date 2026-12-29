@@ -36,6 +36,11 @@ enum AXHelpers {
         /// Both scalar seams delegate through the helpers and therefore perform
         /// their own fresh Help guard. This is delegation, not stored permission.
         let helpReadsAreGuarded: Bool
+        /// The numbers of the popup-menu windows on screen that belong to this element's process. `nil` when they
+        /// could not be read; an injected runtime that omits it never falls through to the window server.
+        var popupMenuWindows: @Sendable (AXUIElement) -> [Int]?
+        /// Sends Escape to this element's process while that one popup-menu window is up.
+        var escapePopupMenu: @Sendable (AXUIElement, Int) -> Void
 
         /// Explicit memberwise initializer, replacing the compiler-synthesized one so
         /// `childrenResult` can default to `nil`. Every existing construction that omits
@@ -55,7 +60,9 @@ enum AXHelpers {
             performActionResult: (@Sendable (AXUIElement, String) -> Result<Void, AXStatusError>)? = nil,
             elementAtPosition: (@Sendable (AXUIElement, CGPoint) -> Result<AXUIElement?, AXStatusError>)? = nil,
             attributeValuesResult: (@Sendable (AXUIElement, [String]) -> Result<[AnyObject], AXStatusError>)? = nil,
-            helpReadsAreGuarded: Bool = false
+            helpReadsAreGuarded: Bool = false,
+            popupMenuWindows: @escaping @Sendable (AXUIElement) -> [Int]? = { _ in nil },
+            escapePopupMenu: @escaping @Sendable (AXUIElement, Int) -> Void = { _, _ in }
         ) {
             self.axApp = axApp
             self.attributeValue = attributeValue
@@ -72,6 +79,8 @@ enum AXHelpers {
             self.elementAtPosition = elementAtPosition
             self.attributeValuesResult = attributeValuesResult
             self.helpReadsAreGuarded = helpReadsAreGuarded
+            self.popupMenuWindows = popupMenuWindows
+            self.escapePopupMenu = escapePopupMenu
         }
 
         /// #1565 review: the same runtime, except that once the current task is cancelled no
@@ -131,7 +140,9 @@ enum AXHelpers {
                 childCount: childCount, actionNames: actionNames, actionNamesResult: actionNamesResult,
                 childrenResult: childrenResult, attributeValueResult: attributeValueResult,
                 performActionResult: performActionResult, elementAtPosition: elementAtPosition,
-                attributeValuesResult: attributeValuesResult, helpReadsAreGuarded: base.helpReadsAreGuarded)
+                attributeValuesResult: attributeValuesResult, helpReadsAreGuarded: base.helpReadsAreGuarded,
+                popupMenuWindows: { stop() ? nil : base.popupMenuWindows($0) },
+                escapePopupMenu: { if !stop() { base.escapePopupMenu($0, $1) } })
         }
 
         static let production = Runtime(
@@ -228,6 +239,18 @@ enum AXHelpers {
                 guard status == .success else { return .failure(AXStatusError(raw: status.rawValue)) }
                 guard let values else { return .failure(AXStatusError(raw: AXError.cannotComplete.rawValue)) }
                 return .success(values as [AnyObject])
+            },
+            popupMenuWindows: { owner in
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(owner, &pid) == .success, pid > 0,
+                      let windows = AXLogicProElements.Runtime.liveOnScreenWindowList() else { return nil }
+                return LogicOnScreenWindows.logicOwned(windows, logicPID: pid)
+                    .filter { $0.layer == LogicOnScreenWindows.popupMenuLevel }.map(\.number)
+            },
+            escapePopupMenu: { owner, window in
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(owner, &pid) == .success, pid > 0 else { return }
+                AccessibilityChannel.PopupWatch.escape(pid, popupNumber: window)
             }
         )
     }
